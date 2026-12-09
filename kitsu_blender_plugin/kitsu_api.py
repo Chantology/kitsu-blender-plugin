@@ -409,6 +409,21 @@ class KitsuSession:
             client=self.client,
         )
 
+    def previews_for_revision(self, task, revision):
+        """The task's preview files that carry revision number `revision`
+        (several when variations were published with it). Empty when
+        `revision` is None — an unversioned publish never overwrites."""
+        if revision is None:
+            return []
+        previews = self.gazu.files.get_all_preview_files_for_task(task, client=self.client)
+        return [p for p in previews if p.get("revision") == revision]
+
+    def remove_preview(self, preview_file):
+        """Delete one preview file (and the drawovers made on it) from
+        Kitsu. Used only after the artist confirmed overwriting it. May be
+        refused by the server for roles not allowed to delete."""
+        return self.gazu.files.remove_preview_file(preview_file, client=self.client)
+
     def add_comment(self, task, task_status, comment=""):
         """Post a status change + comment with no preview file attached —
         used when nothing was explicitly queued to publish, so a status

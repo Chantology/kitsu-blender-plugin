@@ -21,7 +21,9 @@ from . import (
     annotations_raster,
     async_utils,
     blender_scene,
+    capture_job,
     capture_naming,
+    ffmpeg_encode,
     image_popup,
     kitsu_api,
     panels,
@@ -1307,71 +1309,362 @@ class KITSU_OT_remove_variation(bpy.types.Operator):
         return {"FINISHED"}
 
 
+# ---------------------------------------------------------------------------
+# Publish Capture
+#
+# The same steps every DCC plugin uses (see capture_job.py):
+#   1. preflight before any UI (task, saved scene, ffmpeg, viewport)
+#   2. the capture dialog (status, comment, frame range, burn-ins, and
+#      read-only camera/resolution/color/audio info from the scene)
+#   3. an overwrite confirmation when this version already exists locally
+#      or on Kitsu
+#   4. a modal operator driving capture_job frame by frame, with progress
+#      and Cancel in the Kitsu panel and the status bar; ESC also cancels
+# ---------------------------------------------------------------------------
+
+
+def _capture_running():
+    job = state.runtime.capture_job
+    return job is not None and not job.finished
+
+
+def _reset_capture_range(context):
+    scene = context.scene
+    wm_props = context.window_manager.kitsu
+    wm_props.capture_frame_start = scene.frame_start
+    wm_props.capture_frame_end = scene.frame_end
+
+
 class KITSU_OT_publish_capture(bpy.types.Operator):
     bl_idname = "kitsu.publish_capture"
     bl_label = "Publish Capture"
-    bl_description = "Export the full playback range as a video and publish it as a new Kitsu revision"
+    bl_description = (
+        "Capture a frame range of the scene as a video (with the scene's "
+        "camera, resolution, color management and audio) and publish it as "
+        "a new Kitsu revision"
+    )
 
     status_id: bpy.props.EnumProperty(name="Status", items=properties._status_items)
     comment: bpy.props.StringProperty(name="Comment", default="")
 
     def invoke(self, context, event):
+        if _capture_running():
+            self.report({"ERROR"}, "A capture is already running.")
+            return {"CANCELLED"}
         if not state.runtime.is_logged_in() or state.runtime.task is None:
             self.report({"ERROR"}, "Detect a task first.")
             return {"CANCELLED"}
-        if not blender_scene.scene_path():
+        scene_path = blender_scene.scene_path()
+        if not scene_path:
             self.report({"ERROR"}, "Save the scene first.")
             return {"CANCELLED"}
-        return context.window_manager.invoke_props_dialog(self)
+        try:
+            try:
+                ffmpeg = ffmpeg_encode.find_ffmpeg(get_preferences(context).ffmpeg_path)
+            except ffmpeg_encode.FFmpegNotFound:
+                ffmpeg = None  # no ffmpeg installed: Blender's built-in encoder
+            blender_scene.preflight_capture(context.scene)
+        except (ffmpeg_encode.FFmpegError, blender_scene.BlenderSceneError) as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+
+        revision = versioning.parse_version_number(scene_path)
+        project = state.runtime.project or {}
+        user = state.runtime.current_user or {}
+        filename = capture_naming.build_capture_filename(
+            project.get("name", ""),
+            state.runtime.task_breadcrumb,
+            state.runtime.task_context,
+            revision,
+            user,
+        )
+        output_path = os.path.join(os.path.dirname(scene_path), "capture", f"{filename}.mp4")
+
+        # One quick request, so the dialog can already say whether this
+        # version will overwrite something on Kitsu.
+        existing, existing_error = [], None
+        try:
+            existing = state.runtime.session.previews_for_revision(state.runtime.task, revision)
+        except Exception as exc:  # noqa: BLE001 - shown in the dialog, not fatal
+            existing_error = str(exc)
+
+        state.runtime.pending_capture = {
+            "ffmpeg": ffmpeg,
+            "filename": filename,
+            "output_path": output_path,
+            "revision": revision,
+            "user_token": capture_naming.user_initials(user),
+            "defaults": blender_scene.capture_defaults(context.scene),
+            "existing_previews": existing,
+            "existing_error": existing_error,
+            "replace_confirmed": False,
+        }
+        _reset_capture_range(context)
+        return context.window_manager.invoke_props_dialog(
+            self, width=460, title="Publish Capture", confirm_text="Capture & Publish"
+        )
+
+    def draw(self, context):
+        layout = self.layout
+        pending = state.runtime.pending_capture or {}
+        defaults = pending.get("defaults", {})
+        wm_props = context.window_manager.kitsu
+
+        layout.prop(self, "status_id")
+        layout.prop(self, "comment")
+
+        layout.separator()
+        row = layout.row(align=True)
+        row.label(text="Frames")
+        row.prop(wm_props, "capture_frame_start")
+        row.prop(wm_props, "capture_frame_end")
+        row.operator("kitsu.publish_capture_reset_range", text="", icon="LOOP_BACK")
+
+        box = layout.box()
+        col = box.column(align=True)
+        camera = defaults.get("camera")
+        col.label(
+            text=f"Camera: {camera}" if camera else "Viewport (no scene camera)",
+            icon="CAMERA_DATA" if camera else "VIEW3D",
+        )
+        col.label(
+            text=f"{defaults.get('width')} x {defaults.get('height')} · "
+            f"{defaults.get('fps', 0):g} fps",
+            icon="IMAGE_DATA",
+        )
+        col.label(text=f"Color: {defaults.get('color', '')}", icon="COLOR")
+        sources = defaults.get("audio_sources", 0)
+        col.label(
+            text=f"Audio: {sources} source(s)" if sources else "No audio",
+            icon="SPEAKER" if sources else "MUTE_IPO_OFF",
+        )
+        if pending.get("ffmpeg"):
+            col.label(text="Encoder: ffmpeg", icon="FILE_MOVIE")
+        else:
+            col.label(text="Encoder: Blender built-in (no ffmpeg found)", icon="BLENDER")
+
+        layout.prop(wm_props, "capture_burnins")
+
+        col = layout.column(align=True)
+        col.label(text=f"Output: {pending.get('filename', '')}.mp4", icon="FILE_MOVIE")
+        if pending.get("existing_previews"):
+            col.label(
+                text=f"v{pending['revision']:03d} is already published on Kitsu — "
+                "you'll be asked before it's replaced.",
+                icon="ERROR",
+            )
+        elif pending.get("existing_error"):
+            col.label(text="Could not check Kitsu for an existing version.", icon="ERROR")
 
     def execute(self, context):
+        pending = state.runtime.pending_capture
+        if pending is None:
+            return {"CANCELLED"}
         status = _resolve_status(self.status_id)
         if status is None:
             self.report({"ERROR"}, "Choose a status first.")
             return {"CANCELLED"}
-
-        session = state.runtime.session
-        task = state.runtime.task
-        breadcrumb = state.runtime.task_breadcrumb
-        task_context = state.runtime.task_context
-        project = state.runtime.project or {}
-        user = state.runtime.current_user or {}
-        scene_path = blender_scene.scene_path()
-        revision = versioning.parse_version_number(scene_path)
-
-        filename = capture_naming.build_capture_filename(
-            project.get("name", ""), breadcrumb, task_context, revision, user
-        )
-        capture_dir = os.path.join(os.path.dirname(scene_path), "capture")
-        os.makedirs(capture_dir, exist_ok=True)
-        output_path = os.path.join(capture_dir, f"{filename}.mp4")
-
-        try:
-            blender_scene.capture_viewport_video(output_path)
-        except blender_scene.BlenderSceneError as exc:
-            self.report({"ERROR"}, str(exc))
+        wm_props = context.window_manager.kitsu
+        if wm_props.capture_frame_end < wm_props.capture_frame_start:
+            self.report({"ERROR"}, "The end frame is before the start frame.")
             return {"CANCELLED"}
 
-        comment_text = self.comment
+        pending["status"] = status
+        pending["comment"] = self.comment
+        pending["first_frame"] = wm_props.capture_frame_start
+        pending["last_frame"] = wm_props.capture_frame_end
+        pending["burnins"] = wm_props.capture_burnins
 
-        def work():
-            session.publish_preview(
-                task, status, comment=comment_text, preview_file_path=output_path, revision=revision
-            )
+        if pending["existing_previews"] or os.path.exists(pending["output_path"]):
+            bpy.ops.kitsu.publish_capture_overwrite("INVOKE_DEFAULT")
+        else:
+            bpy.ops.kitsu.publish_capture_run("INVOKE_DEFAULT")
+        return {"FINISHED"}
 
-        def on_done(_result):
-            _set_status(f"Published capture: {output_path}")
-            bpy.ops.kitsu.detect_task("EXEC_DEFAULT")
+
+class KITSU_OT_publish_capture_reset_range(bpy.types.Operator):
+    bl_idname = "kitsu.publish_capture_reset_range"
+    bl_label = "Reset to Scene Range"
+    bl_description = "Use the scene's own frame range again"
+    bl_options = {"INTERNAL"}
+
+    def execute(self, context):
+        _reset_capture_range(context)
+        return {"FINISHED"}
+
+
+class KITSU_OT_publish_capture_overwrite(bpy.types.Operator):
+    bl_idname = "kitsu.publish_capture_overwrite"
+    bl_label = "Overwrite Existing Capture"
+    bl_options = {"INTERNAL"}
+
+    def invoke(self, context, event):
+        pending = state.runtime.pending_capture
+        if pending is None:
+            return {"CANCELLED"}
+        where = []
+        if os.path.exists(pending["output_path"]):
+            where.append("the local file")
+        if pending["existing_previews"]:
+            where.append("the Kitsu preview and its drawovers")
+        version = pending["revision"]
+        label = f"v{version:03d}" if version is not None else "This capture"
+        return context.window_manager.invoke_confirm(
+            self,
+            event,
+            title=f"{label} already exists",
+            message=f"Overwrite it? This replaces {' and '.join(where)}.",
+            confirm_text="Overwrite",
+            icon="WARNING",
+        )
+
+    def execute(self, context):
+        pending = state.runtime.pending_capture
+        if pending is None:
+            return {"CANCELLED"}
+        pending["replace_confirmed"] = True
+        bpy.ops.kitsu.publish_capture_run("INVOKE_DEFAULT")
+        return {"FINISHED"}
+
+
+class KITSU_OT_publish_capture_run(bpy.types.Operator):
+    bl_idname = "kitsu.publish_capture_run"
+    bl_label = "Run Publish Capture"
+    bl_options = {"INTERNAL"}
+
+    _timer = None
+
+    def invoke(self, context, event):
+        pending, state.runtime.pending_capture = state.runtime.pending_capture, None
+        if pending is None or _capture_running():
+            return {"CANCELLED"}
+
+        defaults = pending["defaults"]
+        breadcrumb = list(state.runtime.task_breadcrumb or [])
+        camera = defaults["camera"]
+        spec = capture_job.CaptureSpec(
+            output_path=pending["output_path"],
+            first_frame=pending["first_frame"],
+            last_frame=pending["last_frame"],
+            fps=defaults["fps"],
+            width=defaults["width"],
+            height=defaults["height"],
+            burnins=pending["burnins"],
+            burnin_context={
+                "filename": pending["filename"],
+                "show": (state.runtime.project or {}).get("name", ""),
+                "entities": breadcrumb[:-1],
+                "task_type": breadcrumb[-1] if breadcrumb else "",
+                "version": pending["revision"],
+                "user": pending["user_token"],
+                "camera": camera,
+            },
+            include_audio=True,
+        )
+        publish = capture_job.KitsuPublish(
+            state.runtime.session,
+            state.runtime.task,
+            pending["status"],
+            pending["comment"],
+            pending["revision"],
+            replace=pending["existing_previews"] if pending["replace_confirmed"] else (),
+        )
+        state.runtime.capture_job = capture_job.CaptureJob(
+            blender_scene.CaptureHost(context.scene), spec, pending["ffmpeg"], publish
+        )
+        state.runtime.last_capture = None
+
+        wm = context.window_manager
+        self._timer = wm.event_timer_add(0.01, window=context.window)
+        wm.modal_handler_add(self)
+        return {"RUNNING_MODAL"}
+
+    def modal(self, context, event):
+        job = state.runtime.capture_job
+        if job is None:
+            return self._stop(context)
+        try:
+            if event.type == "ESC" and event.value == "PRESS":
+                job.cancel()
+            elif event.type != "TIMER":
+                # Blender's Event doesn't say which timer fired, so any
+                # TIMER event (ours or another modal's) just ticks the job;
+                # extra ticks are harmless.
+                return {"PASS_THROUGH"}
+            else:
+                job.tick()
+
+            if context.workspace is not None:
+                context.workspace.status_text_set(
+                    f"Kitsu capture: {job.stage_text}  ({int(job.progress * 100)}%)  —  Esc to cancel"
+                )
             async_utils.tag_redraw_all()
+            if job.finished:
+                return self._stop(context)
+            return {"RUNNING_MODAL"}
+        except Exception as exc:  # noqa: BLE001 - never leave a half-run capture behind
+            # Without this, an unexpected error here would end the modal
+            # operator while the job still counts as running, blocking
+            # every later capture until Blender restarts.
+            job.cancel()
+            if not job.finished:
+                job.abort(f"Capture stopped by an unexpected error: {exc}")
+            return self._stop(context)
 
-        def on_error(exc):
-            _set_status(
-                f"Capture saved to {output_path}, but publishing it failed: {exc}",
-                is_error=True,
-            )
-            async_utils.tag_redraw_all()
+    def _stop(self, context):
+        if self._timer is not None:
+            context.window_manager.event_timer_remove(self._timer)
+            self._timer = None
+        if context.workspace is not None:
+            context.workspace.status_text_set(None)
 
-        async_utils.run_async(work, on_done, on_error)
+        job, state.runtime.capture_job = state.runtime.capture_job, None
+        state.runtime.last_capture = job
+        if job is not None:
+            if job.stage == "failed":
+                _set_status(f"Capture failed: {job.error}", is_error=True)
+                self.report({"ERROR"}, job.error)
+            elif job.stage == "cancelled":
+                _set_status("Capture cancelled.")
+            else:
+                message = job.stage_text
+                if job.warnings:
+                    message += " — " + " ".join(job.warnings)
+                _set_status(message, is_error=bool(job.warnings))
+                if job.uploaded:
+                    bpy.ops.kitsu.detect_task("EXEC_DEFAULT")  # show the new revision
+        async_utils.tag_redraw_all()
+        return {"FINISHED"} if job is not None and job.stage == "done" else {"CANCELLED"}
+
+
+class KITSU_OT_publish_capture_cancel(bpy.types.Operator):
+    bl_idname = "kitsu.publish_capture_cancel"
+    bl_label = "Cancel Capture"
+    bl_description = "Stop the running capture (an upload already in progress finishes)"
+    bl_options = {"INTERNAL"}
+
+    def execute(self, context):
+        job = state.runtime.capture_job
+        if job is not None:
+            job.cancel()
+        return {"FINISHED"}
+
+
+class KITSU_OT_open_capture_folder(bpy.types.Operator):
+    bl_idname = "kitsu.open_capture_folder"
+    bl_label = "Open Folder"
+    bl_description = "Open the folder the last capture was saved to"
+    bl_options = {"INTERNAL"}
+
+    def execute(self, context):
+        job = state.runtime.last_capture
+        if job is None:
+            return {"CANCELLED"}
+        folder = os.path.dirname(job.spec.output_path)
+        if not os.path.isdir(folder):
+            self.report({"ERROR"}, f"Folder not found: {folder}")
+            return {"CANCELLED"}
+        bpy.ops.wm.path_open(filepath=folder)
         return {"FINISHED"}
 
 
@@ -1381,4 +1674,9 @@ PUBLISH_CLASSES = (
     KITSU_OT_add_variation_from_file,
     KITSU_OT_remove_variation,
     KITSU_OT_publish_capture,
+    KITSU_OT_publish_capture_reset_range,
+    KITSU_OT_publish_capture_overwrite,
+    KITSU_OT_publish_capture_run,
+    KITSU_OT_publish_capture_cancel,
+    KITSU_OT_open_capture_folder,
 )

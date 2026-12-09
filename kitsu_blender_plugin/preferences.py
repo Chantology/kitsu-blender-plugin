@@ -59,6 +59,15 @@ class KitsuAddonPreferences(bpy.types.AddonPreferences):
         min=0,
         soft_max=600,
     )
+    ffmpeg_path: bpy.props.StringProperty(
+        name="ffmpeg",
+        description="ffmpeg executable (or its folder) used by Publish Capture "
+        "to encode the video and add audio and burn-ins. Leave empty to use "
+        "the ffmpeg on the system PATH, or Blender's built-in encoder when "
+        "there is none",
+        subtype="FILE_PATH",
+        default="",
+    )
 
     def draw(self, context):
         layout = self.layout
@@ -72,6 +81,7 @@ class KitsuAddonPreferences(bpy.types.AddonPreferences):
         layout.prop(self, "api_token")
         layout.separator()
         layout.prop(self, "preview_render_time_limit")
+        layout.prop(self, "ffmpeg_path")
 
 
 def ensure_addon_entry():

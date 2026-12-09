@@ -420,8 +420,23 @@ class KITSU_PT_publish_capture(KITSU_PT_base, bpy.types.Panel):
 
     def draw(self, context):
         layout = self.layout
-        layout.label(text="Export the full playback range as a video.")
+        job = state.runtime.capture_job
+        if job is not None and not job.finished:
+            box = layout.box()
+            box.progress(factor=job.progress, type="BAR", text=job.stage_text)
+            row = box.row()
+            row.enabled = job.stage != "kitsu"  # an upload in progress can't be pulled back
+            row.operator("kitsu.publish_capture_cancel", icon="CANCEL")
+            return
+
+        layout.label(text="Capture a frame range as a video and publish it.")
         layout.operator("kitsu.publish_capture", icon="RENDER_ANIMATION")
+
+        last = state.runtime.last_capture
+        if last is not None and last.stage == "done":
+            row = layout.row(align=True)
+            row.label(text=os.path.basename(last.spec.output_path), icon="CHECKMARK")
+            row.operator("kitsu.open_capture_folder", text="", icon="FILE_FOLDER")
 
 
 PUBLISH_CLASSES = (

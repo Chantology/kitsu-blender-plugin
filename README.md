@@ -75,11 +75,17 @@ capabilities are different:
   rather than rendering for hours or publishing unshaded frames. Solid and
   Material Preview are drawn by Blender's own internal engines and work
   normally on any render engine.
-- **Full-scene video export** ("Publish Capture") is actually *simpler*
-  here than on every other host: Blender's own render pipeline links
-  ffmpeg directly, so a full-range video is written in one step with no
-  external `ffmpeg` binary required on PATH at all (the Houdini port needs
-  one; Blender doesn't).
+- **Full-scene video export** ("Publish Capture") is the pilot of the
+  shared capture design that every DCC plugin will follow: Blender renders
+  the frames (viewport render, scene camera, scene resolution and color
+  management), and the host-agnostic `capture_job.py` / `ffmpeg_encode.py`
+  / `capture_burnins.py` turn them into the H.264 MP4 with audio and
+  optional burn-ins with an external `ffmpeg` (PATH, or the path in the
+  add-on preferences), checked before the dialog opens. When there's no
+  ffmpeg at all, `blender_encode.py` encodes with Blender's own built-in
+  ffmpeg instead (a temporary sequencer scene with the frames, the audio
+  and the burn-in bar as strips), so capturing works without installing
+  anything.
 - **Camera background image** (the drawover-overlay feature) uses
   `Camera.background_images` instead of a Maya image plane; a per-frame
   animated drawover sequence uses a `MovieClip` datablock (Blender already
@@ -106,6 +112,10 @@ kitsu_blender_plugin/
   task_detection.py        # resolves asset/shot task from folder structure
   versioning.py            # parses "_v###" filename versions
   capture_naming.py        # studio review-file naming convention for Publish Capture
+  capture_burnins.py       # studio-editable burn-in text/look for Publish Capture
+  capture_job.py           # Publish Capture pipeline as a tick-driven job (host-agnostic)
+  ffmpeg_encode.py         # finds ffmpeg, builds/runs the encode (host-agnostic)
+  blender_encode.py        # fallback encode with Blender's built-in ffmpeg
   video_annotations.py     # per-frame drawover extraction for video previews
   annotations_raster.py    # renders Kitsu drawovers (numpy + gpu/blf for text)
   blender_scene.py         # scene path, viewport/video capture, camera background, markers
@@ -248,9 +258,34 @@ login attempt with a specific message, not the whole add-on.
    just the status change and comment. If the `.blend` filename ends in a
    `_v###`-style version, that number becomes the Kitsu revision number
    too.
-5. **Publish Capture** (a sub-panel under Publish) exports the full
-   playback range as an H.264 `.mp4` and publishes it as a new revision —
-   no external `ffmpeg` needed, Blender's own render pipeline handles it.
+5. **Publish Capture** (a sub-panel under Publish) captures a frame range
+   as an H.264 `.mp4` and publishes it as a new revision:
+   - Before anything opens it checks the task, that the scene is saved,
+     that a 3D Viewport is visible, and looks for **ffmpeg** (system PATH,
+     or *ffmpeg* in the add-on preferences; it needs libx264). Without
+     any ffmpeg the capture still works using **Blender's built-in
+     encoder**; the dialog shows which encoder is used. Differences with
+     the built-in one: Blender is busy for the few seconds of the encode
+     step itself (it can't be cancelled midway), and burn-ins come from
+     the same `capture_burnins.py` with the same layout. An ffmpeg set in
+     the preferences that doesn't exist or lacks libx264 is reported as an
+     error rather than silently skipped.
+   - The dialog asks for status and comment, shows the frame range
+     (filled in from the scene, changeable for this capture only, with a
+     reset button) and, read-only, what comes from the scene: camera (the
+     scene camera; the viewport as framed when there is none), resolution
+     (render resolution × %), fps, color management and audio sources.
+   - **Create burn-ins** draws a bar at the bottom of the video. It shows
+     the capture's file name by default; edit `capture_burnins.py` to
+     change the text (e.g. add a `{frame}` counter), font or look.
+   - If this version already exists (the local file, or a Kitsu preview
+     with the same revision) a pop-up asks before overwriting. Confirming
+     replaces the file and deletes the old Kitsu preview, including its
+     drawovers, once the new video has encoded successfully.
+   - While it runs, the panel and the status bar show the current step and
+     progress; Blender stays responsive. **Cancel** or `Esc` stops it
+     (except during the upload). Scene audio (sound strips, speakers) is
+     always included.
    Saved to `<scene folder>/capture/<name>.mp4`, following the same
    `<Show>[_<Episode>]_<Sequence>_<Shot>_v<version>_<InitialLastname>.mp4`
    convention as the other ports (swap `capture_naming.py`'s

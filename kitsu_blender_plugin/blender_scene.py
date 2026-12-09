@@ -7,14 +7,11 @@ stays host-agnostic:
 
 - the current scene's file path (for task detection + version parsing)
 - a single-frame viewport capture (what gets published as the preview)
-- a full playback-range video capture (for the "Publish Capture" feature)
+- the frame-by-frame host for Publish Capture (see capture_job.py)
 - a camera background image showing a review drawover in the viewport
 - timeline markers for frame-based video feedback
 
-Two things are simpler here than on every other host this plugin has been
-ported to: Blender's own render pipeline links ffmpeg directly (confirmed
-for Blender 5.2 — no external `ffmpeg` binary on PATH is required, unlike
-the Houdini port), and a per-frame drawover sequence needs no custom
+A per-frame drawover sequence needs no custom
 per-frame expression/driver the way Maya's image plane did — a `MovieClip`
 datablock already re-reads whichever numbered file matches the current
 frame on its own.
@@ -321,7 +318,11 @@ def _temporary_render_settings(scene):
         "resolution_percentage": render.resolution_percentage,
     }
     image_settings = render.image_settings
-    saved_image = {"file_format": image_settings.file_format}
+    saved_image = {
+        "file_format": image_settings.file_format,
+        "color_mode": image_settings.color_mode,
+        "color_depth": image_settings.color_depth,
+    }
     if hasattr(image_settings, "media_type"):
         saved_image["media_type"] = image_settings.media_type
     ffmpeg_saved = None
@@ -347,6 +348,13 @@ def _temporary_render_settings(scene):
             image_settings.media_type = saved_image["media_type"]
         if "file_format" in saved_image:
             image_settings.file_format = saved_image["file_format"]
+        # Only valid once file_format is back: the allowed values depend on it.
+        for key in ("color_mode", "color_depth"):
+            if key in saved_image:
+                try:
+                    setattr(image_settings, key, saved_image[key])
+                except (TypeError, ValueError):
+                    pass
         if ffmpeg_saved is not None:
             for key, value in ffmpeg_saved.items():
                 setattr(render.ffmpeg, key, value)
@@ -465,105 +473,213 @@ def _render_still_with_engine(scene, target_path, time_limit=None):
     return target_path
 
 
-def capture_viewport_video(output_path, start_frame=None, end_frame=None):
-    """Capture the playback range (or an explicit frame range) of the
-    active viewport as an H.264 .mp4 at `output_path`.
+# ---------------------------------------------------------------------------
+# Publish Capture (full frame range, driven frame by frame by capture_job)
+# ---------------------------------------------------------------------------
 
-    Blender's own render pipeline links ffmpeg directly, so this writes
-    the video in one step — no PNG-sequence-then-external-ffmpeg-subprocess
-    two-step is needed here, unlike the Houdini/Maya ports.
 
-    `view_context=True`, with the captured viewport forced into true
-    Camera View for the duration (see `_temporary_camera_view` and the
-    matching comment on `capture_viewport`) — keeps the viewport's own
-    live shading while still framing exactly through the scene's actual
-    camera.
+def _scene_strips(scene):
+    editor = scene.sequence_editor
+    if editor is None:
+        return []
+    strips = getattr(editor, "strips_all", None)  # Blender 5.x
+    if strips is None:
+        strips = getattr(editor, "sequences_all", [])  # Blender 4.x
+    return list(strips)
 
-    'Rendered' shading on an add-on engine is refused outright rather than
-    captured or force-rendered (see below).
-    """
-    scene = bpy.context.scene
-    output_dir = os.path.dirname(output_path) or "."
-    os.makedirs(output_dir, exist_ok=True)
 
-    start_frame = scene.frame_start if start_frame is None else start_frame
-    end_frame = scene.frame_end if end_frame is None else end_frame
+def scene_audio_sources(scene=None):
+    """Number of audible sound sources in the scene: unmuted sound strips
+    in the Sequencer plus speaker objects with a sound."""
+    scene = scene or bpy.context.scene
+    count = sum(1 for strip in _scene_strips(scene) if strip.type == "SOUND" and not strip.mute)
+    for obj in scene.objects:
+        if obj.type == "SPEAKER" and obj.data.sound is not None and not obj.data.muted:
+            count += 1
+    return count
 
-    override, region_3d = _find_view3d_context()
+
+def capture_resolution(scene=None):
+    """The size the viewport render writes: render resolution scaled by
+    the scene's resolution percentage, exactly like a real render."""
+    scene = scene or bpy.context.scene
+    render = scene.render
+    scale = render.resolution_percentage / 100.0
+    return max(1, int(render.resolution_x * scale)), max(1, int(render.resolution_y * scale))
+
+
+def color_description(scene=None):
+    """Short text for the scene's color management, e.g. "AgX · sRGB" or
+    "AgX · Punchy · sRGB"."""
+    scene = scene or bpy.context.scene
+    view = scene.view_settings
+    parts = [view.view_transform]
+    if view.look and view.look != "None":
+        parts.append(view.look.split(" - ")[-1])
+    parts.append(scene.display_settings.display_device)
+    return " · ".join(parts)
+
+
+def capture_defaults(scene=None):
+    """What a capture of this scene uses unless the artist changes the
+    frame range: everything comes from the scene's own settings."""
+    scene = scene or bpy.context.scene
+    width, height = capture_resolution(scene)
+    camera = scene.camera
+    return {
+        "first_frame": scene.frame_start,
+        "last_frame": scene.frame_end,
+        "fps": scene_fps(scene),
+        "width": width,
+        "height": height,
+        "camera": camera.name if camera is not None else "",
+        "color": color_description(scene),
+        "audio_sources": scene_audio_sources(scene),
+    }
+
+
+def preflight_capture(scene=None):
+    """Raise BlenderSceneError if the scene can't be captured right now."""
+    scene = scene or bpy.context.scene
+    override, _region_3d = _find_view3d_context()
     if override is None:
         raise BlenderSceneError(
-            "No 3D Viewport is visible — make sure a Viewport is open "
-            "before capturing."
+            "No 3D Viewport is visible — make sure a Viewport is open before capturing."
         )
-
-    # Like capture_viewport: render into a private temp dir with a fixed
-    # base name, then find whatever file Blender actually produced and move
-    # it to the exact requested path. Predicting Blender's own output
-    # filename for FFmpeg video (base path + guessed extension) turned out
-    # not to reliably match what actually gets written — safer to render
-    # somewhere private and pick up whatever's there afterward, exactly the
-    # same reasoning already applied to the single-frame still capture.
-    space = override["area"].spaces.active
-    if _needs_full_render(scene, space):
-        # Deliberately NOT falling back to a full render the way the
-        # single-frame capture does: rendering a whole playback range with an
-        # add-on engine can take hours and would freeze Blender for all of
-        # it. Better to say so than to either hang or hand back a video of
-        # unshaded frames.
+    if _needs_full_render(scene, override["area"].spaces.active):
+        # A real render of a whole frame range with an add-on engine can
+        # take hours, so it is refused rather than started.
         raise BlenderSceneError(
             f"The viewport is set to Rendered shading with the "
-            f"{scene.render.engine} engine — Blender cannot capture that "
-            "from the viewport, so every frame would come out unshaded. "
-            "Switch the viewport to Material Preview to capture, or render "
-            "the sequence yourself and publish the file."
+            f"{scene.render.engine} engine — Blender cannot capture that from "
+            "the viewport. Switch the viewport to Material Preview to capture, "
+            "or render the sequence yourself and publish the file."
         )
 
-    capture_dir = tempfile.mkdtemp(prefix="kitsu_capture_video_")
-    try:
-        with _temporary_render_settings(scene), _temporary_camera_view(
-            region_3d, space
-        ), _temporary_clean_viewport(space):
-            scene.render.filepath = os.path.join(capture_dir, "capture")
-            image_settings = scene.render.image_settings
-            if hasattr(image_settings, "media_type"):
-                # Blender 5.x: file_format now controls container/codec
-                # together with media_type='VIDEO' selecting the video
-                # pipeline.
-                image_settings.media_type = "VIDEO"
-                image_settings.file_format = "FFMPEG"
-            else:
-                # Older Blender: a single enum on image_settings selects
-                # FFmpeg output directly.
-                image_settings.file_format = "FFMPEG"
-            if hasattr(scene.render, "ffmpeg"):
-                scene.render.ffmpeg.format = "MPEG4"
-                scene.render.ffmpeg.codec = "H264"
-                scene.render.ffmpeg.constant_rate_factor = "MEDIUM"
 
-            original_start, original_end = scene.frame_start, scene.frame_end
-            scene.frame_start, scene.frame_end = start_frame, end_frame
-            try:
-                with bpy.context.temp_override(**override):
-                    result = bpy.ops.render.opengl(
-                        animation=True, view_context=True, render_keyed_only=False
-                    )
-            finally:
-                scene.frame_start, scene.frame_end = original_start, original_end
+class CaptureHost:
+    """capture_job's host adapter for Blender.
 
-            if result != {"FINISHED"}:
-                raise BlenderSceneError("Viewport video capture did not complete.")
+    `begin()` switches the capture viewport into camera view (when the
+    scene has a camera — otherwise the viewport is captured as framed),
+    hides overlays and points output at 8-bit RGB PNG; `end()` puts every
+    one of those back. Frames come from the viewport render at the
+    scene's own resolution and color management (view transform, look,
+    display device), so the video looks like the scene's render output.
+    Cameras bound to timeline markers switch per frame via `frame_set`.
+    """
 
-        produced = sorted(glob.glob(os.path.join(capture_dir, "capture*")))
-        if not produced:
+    def __init__(self, scene=None):
+        self.scene = scene or bpy.context.scene
+        self._stack = None
+        self._override = None
+        self._frame_before = None
+        self._audio_expected = 0
+        self._audio_size = -1
+
+    def begin(self):
+        preflight_capture(self.scene)
+        override, region_3d = _find_view3d_context()
+        space = override["area"].spaces.active
+        self._override = override
+        self._frame_before = self.scene.frame_current
+
+        stack = contextlib.ExitStack()
+        try:
+            stack.enter_context(_temporary_render_settings(self.scene))
+            stack.enter_context(_temporary_camera_view(region_3d, space))
+            stack.enter_context(_temporary_clean_viewport(space))
+            _set_still_image_output(self.scene.render)
+            image_settings = self.scene.render.image_settings
+            image_settings.color_mode = "RGB"
+            image_settings.color_depth = "8"
+        except Exception:
+            stack.close()
+            raise
+        self._stack = stack
+
+    def end(self):
+        stack, self._stack = self._stack, None
+        try:
+            if stack is not None:
+                stack.close()
+        finally:
+            if self._frame_before is not None:
+                self.scene.frame_set(self._frame_before)
+                self._frame_before = None
+
+    def render_frame(self, frame, path):
+        scene = self.scene
+        scene.frame_set(frame)
+        # Don't predict the name write_still uses: for a single still the
+        # OpenGL render writes "<filepath>.png" with no frame number, unlike
+        # render.frame_path() (confirmed on 5.2 — it wrote "render_.png"
+        # where frame_path said "render_0001.png"). Render under a private
+        # prefix and pick up whatever file appeared, the same approach as
+        # capture_viewport.
+        prefix = os.path.join(os.path.dirname(path), "kitsu_render_tmp")
+        for stale in glob.glob(prefix + "*"):
+            os.remove(stale)
+        scene.render.filepath = prefix
+        try:
+            with bpy.context.temp_override(**self._override):
+                result = bpy.ops.render.opengl(write_still=True, view_context=True)
+        except RuntimeError as exc:
+            raise BlenderSceneError(f"Frame {frame} could not be captured: {exc}") from exc
+        produced = glob.glob(prefix + "*")
+        if result != {"FINISHED"} or not produced:
             raise BlenderSceneError(
-                "Viewport video capture produced no output file — make sure "
-                "a 3D Viewport is visible and the playback range is valid."
+                f"Frame {frame} could not be captured — make sure the 3D "
+                "Viewport stays open while capturing."
             )
-        shutil.move(produced[0], output_path)
-    finally:
-        shutil.rmtree(capture_dir, ignore_errors=True)
+        os.replace(produced[0], path)
 
-    return output_path
+    def mixdown_audio(self, path, first_frame, last_frame):
+        """Start mixing the scene's audio for the range into a WAV.
+
+        Blender writes it in a background job (confirmed on 5.2), so
+        `audio_ready` reports when it's done. The range is read when the
+        call starts (also confirmed), so the scene's own range is put back
+        right away."""
+        scene = self.scene
+        if scene_audio_sources(scene) == 0:
+            return False
+        saved = scene.frame_start, scene.frame_end
+        try:
+            scene.frame_start, scene.frame_end = first_frame, last_frame
+            result = bpy.ops.sound.mixdown(
+                filepath=path,
+                check_existing=False,
+                relative_path=False,
+                container="WAV",
+                codec="PCM",
+                format="S16",
+                mixrate=48000,
+                channels="STEREO",
+            )
+        finally:
+            scene.frame_start, scene.frame_end = saved
+        if result != {"FINISHED"}:
+            raise BlenderSceneError("Blender could not mix the scene's audio.")
+        seconds = (last_frame - first_frame + 1) / scene_fps(scene)
+        self._audio_expected = int(seconds * 48000 * 2 * 2 * 0.98)  # stereo, 16 bit
+        self._audio_size = -1
+        return True
+
+    def audio_ready(self, path):
+        """True once the WAV has (about) its expected size and stopped growing."""
+        if not os.path.exists(path):
+            return False
+        size = os.path.getsize(path)
+        stable = size == self._audio_size
+        self._audio_size = size
+        return stable and size >= self._audio_expected
+
+    def make_encoder(self, **kwargs):
+        """Blender's built-in encoder, used when no ffmpeg is installed."""
+        from . import blender_encode
+
+        return blender_encode.BlenderEncoder(**kwargs)
 
 
 def _active_camera(context=None):

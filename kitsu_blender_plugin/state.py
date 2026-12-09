@@ -84,6 +84,14 @@ class RuntimeState:
 
         self.publish_variations = []  # local file paths queued to publish (first = main preview, rest = variations)
 
+        # Publish Capture: the confirmed-but-not-started capture (set by the
+        # dialog, consumed by the overwrite confirm / run operator), the
+        # running capture_job.CaptureJob, and the last finished one so the
+        # panel can show its result.
+        self.pending_capture = None
+        self.capture_job = None
+        self.last_capture = None
+
     def is_logged_in(self):
         return self.session is not None
 

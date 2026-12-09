@@ -279,6 +279,24 @@ class KitsuSessionProperties(bpy.types.PropertyGroup):
         # worked" number; the panel formats this as "X.Xh" itself instead.
         update=_on_timesheet_hours_update,
     )
+    # Publish Capture dialog. The frame range is refilled from the scene
+    # every time the dialog opens, so a changed range only ever applies to
+    # that one capture and the scene itself is never touched.
+    capture_frame_start: bpy.props.IntProperty(
+        name="Start",
+        description="First frame to capture (filled in from the scene)",
+        default=1,
+    )
+    capture_frame_end: bpy.props.IntProperty(
+        name="End",
+        description="Last frame to capture (filled in from the scene)",
+        default=250,
+    )
+    capture_burnins: bpy.props.BoolProperty(
+        name="Create burn-ins",
+        description="Burn a bar with the capture's name into the bottom of the video",
+        default=False,
+    )
 
 
 def get_session_properties(context):
