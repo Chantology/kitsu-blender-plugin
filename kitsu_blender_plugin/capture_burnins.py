@@ -15,6 +15,7 @@ drawn. `ctx` is a plain dict with these keys:
 
     filename     the capture's file name without extension
                  (e.g. "MyShow_seq010_sh0100_v003_JDoe")
+    extension    the capture's file extension, e.g. ".mp4"
     show         production name
     entities     list of entity names, e.g. ["ep01", "seq010", "sh0100"]
                  or ["Character", "Hero"] for an asset
@@ -32,8 +33,8 @@ it changes on every frame:
 
     {frame}      the scene frame number of the frame being shown
 
-e.g. a studio wanting a frame counter on the right would return
-    {"left": ctx["filename"], "right": "{frame} / %d" % ctx["last_frame"]}
+The default puts the file name on the left and a frame counter on the
+right, e.g. "MyShow_seq010_sh0100_v003_JDoe.mp4" ... "1012 / 1100".
 """
 
 import os
@@ -74,9 +75,10 @@ _SYSTEM_FONTS = {
 
 def build_burnin_text(ctx):
     """Studio hook: return {"left": str, "center": str, "right": str}."""
-    return {
-        "left": ctx.get("filename", ""),
-    }
+    slots = {"left": ctx.get("filename", "") + ctx.get("extension", "")}
+    if ctx.get("last_frame") is not None:
+        slots["right"] = "{frame} / %d" % ctx["last_frame"]
+    return slots
 
 
 def font_file():

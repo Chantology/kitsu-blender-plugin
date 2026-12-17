@@ -327,6 +327,7 @@ class CaptureJob:
 
     def _burnin_slots(self):
         ctx = dict(self.spec.burnin_context)
+        ctx.setdefault("extension", os.path.splitext(self.spec.output_path)[1])
         ctx.setdefault("first_frame", self.spec.first_frame)
         ctx.setdefault("last_frame", self.spec.last_frame)
         ctx.setdefault("fps", self.spec.fps)

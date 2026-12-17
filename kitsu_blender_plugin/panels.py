@@ -253,6 +253,52 @@ def _format_comment_line(comment):
     return f"{prefix} - {person_name}: {text}" if prefix else f"{person_name}: {text}"
 
 
+def _wrap_to_width(text, max_px, context):
+    """Split `text` into lines that fit `max_px` pixels of UI text.
+
+    Blender labels and buttons never wrap; they cut long text with "...".
+    So the text is wrapped here, measured with blf at the UI font size,
+    which gives one label per line. Line breaks in the text are kept.
+    """
+    try:
+        import blf
+
+        prefs = context.preferences
+        points = prefs.ui_styles[0].widget.points
+        blf.size(0, points * prefs.system.ui_scale)
+
+        def width(s):
+            return blf.dimensions(0, s)[0]
+
+        if width("abc") <= 0:  # blf measures 0 without a GPU (background)
+            raise RuntimeError("blf cannot measure text")
+    except Exception:  # no blf (background mode) or an odd font setup
+        char_px = 7.0 * context.preferences.system.ui_scale
+
+        def width(s):
+            return len(s) * char_px
+
+    lines = []
+    for paragraph in (text or "").splitlines() or [""]:
+        line = ""
+        for word in paragraph.split():
+            candidate = f"{line} {word}" if line else word
+            if line and width(candidate) > max_px:
+                lines.append(line)
+                line = word
+            else:
+                line = candidate
+            # A single word wider than the panel: break it by characters.
+            while width(line) > max_px and len(line) > 1:
+                cut = len(line) - 1
+                while cut > 1 and width(line[:cut]) > max_px:
+                    cut -= 1
+                lines.append(line[:cut])
+                line = line[cut:]
+        lines.append(line)
+    return lines
+
+
 def sync_comment_items(context):
     """Rebuild wm.kitsu.comment_items from state.runtime.comments.
 
@@ -312,20 +358,49 @@ class KITSU_PT_feedback(KITSU_PT_base, bpy.types.Panel):
         if not (0 <= selected < len(comments)):
             return
         comment = comments[selected]
+        ui_scale = context.preferences.system.ui_scale
+
+        # The list above shows each comment as one cut-off line; the
+        # selected one is shown here in full, wrapped to the sidebar.
+        text = (comment.get("text") or "").strip()
+        if text:
+            box = layout.box()
+            person = comment.get("person") or {}
+            box.label(
+                text=person.get("full_name") or person.get("email") or "Comment",
+                icon="USER",
+            )
+            col = box.column(align=True)
+            for line in _wrap_to_width(text, context.region.width - 60 * ui_scale, context):
+                col.label(text=line)
 
         checklist = comment.get("checklist") or []
         if checklist:
             box = layout.box()
             box.label(text="Checklist")
+            # Long to-dos wrap over several rows instead of being cut to
+            # "can you...please?". The space left for text is the sidebar
+            # width minus box padding and the checkbox icon.
+            text_px = context.region.width - 100 * ui_scale
             for item_index, item in enumerate(checklist):
-                op = box.operator(
-                    "kitsu.toggle_checklist_item",
-                    text=item.get("text") or "",
-                    icon="CHECKBOX_HLT" if item.get("checked") else "CHECKBOX_DEHLT",
-                    emboss=False,
-                )
-                op.comment_index = selected
-                op.item_index = item_index
+                icon = "CHECKBOX_HLT" if item.get("checked") else "CHECKBOX_DEHLT"
+                lines = _wrap_to_width(item.get("text") or "", text_px, context)
+                col = box.column(align=True)
+                for line_index, line in enumerate(lines):
+                    # Every row is the same toggle button, so clicking any
+                    # part of a wrapped to-do ticks it; only the first row
+                    # shows the checkbox. LEFT alignment keeps the text
+                    # left-aligned (unembossed buttons center it otherwise).
+                    row = col.row(align=True)
+                    row.alignment = "LEFT"
+                    op = row.operator(
+                        "kitsu.toggle_checklist_item",
+                        text=line,
+                        icon=icon if line_index == 0 else "BLANK1",
+                        emboss=False,
+                    )
+                    op.comment_index = selected
+                    op.item_index = item_index
 
         previews = comment.get("previews") or []
         if previews:

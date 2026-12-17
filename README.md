@@ -276,8 +276,9 @@ login attempt with a specific message, not the whole add-on.
      scene camera; the viewport as framed when there is none), resolution
      (render resolution × %), fps, color management and audio sources.
    - **Create burn-ins** draws a bar at the bottom of the video. It shows
-     the capture's file name by default; edit `capture_burnins.py` to
-     change the text (e.g. add a `{frame}` counter), font or look.
+     the capture's file name (e.g. `..._v003_JDoe.mp4`) on the left and a
+     frame counter (`1012 / 1100`) on the right by default; edit
+     `capture_burnins.py` to change the text, font or look.
    - If this version already exists (the local file, or a Kitsu preview
      with the same revision) a pop-up asks before overwriting. Confirming
      replaces the file and deletes the old Kitsu preview, including its

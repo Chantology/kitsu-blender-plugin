@@ -98,6 +98,10 @@ class BurninTests(unittest.TestCase):
 
     def test_default_template_is_filename(self):
         self.assertEqual(capture_burnins.build_burnin_text({"filename": "A_v001"}), {"left": "A_v001"})
+        self.assertEqual(
+            capture_burnins.build_burnin_text({"filename": "A_v001", "extension": ".mp4", "last_frame": 1100}),
+            {"left": "A_v001.mp4", "right": "{frame} / 1100"},
+        )
 
     def test_bar_metrics_scale(self):
         bar, size, margin = capture_burnins.bar_metrics(1080)
@@ -352,7 +356,7 @@ class CaptureJobTests(unittest.TestCase):
         self.assertEqual(len(kwargs["frame_paths"]), 5)
         self.assertEqual(kwargs["first_frame"], 1001)
         self.assertTrue(kwargs["audio_path"].endswith("audio.wav"))
-        self.assertEqual(kwargs["burnin_slots"], {"left": "Show_v003"})
+        self.assertEqual(kwargs["burnin_slots"], {"left": "Show_v003.mp4", "right": "{frame} / 1005"})
         self.assertTrue(kwargs["output_path"].endswith(".encoding.mp4"))
         with open(self.output, "rb") as handle:
             self.assertEqual(handle.read(), b"blender video")
