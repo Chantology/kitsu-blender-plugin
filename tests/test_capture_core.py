@@ -126,6 +126,26 @@ class FindFFmpegTests(unittest.TestCase):
         finally:
             ffmpeg_encode.shutil.which = real_which
 
+    def test_fallback_used_when_not_on_path(self):
+        fallback = os.path.join(tempfile.mkdtemp(), "hffmpeg.exe")
+        open(fallback, "w").close()
+        real_which, real_verify = ffmpeg_encode.shutil.which, ffmpeg_encode._verify
+        ffmpeg_encode.shutil.which = lambda name: None
+        ffmpeg_encode._verify = lambda exe: ("", "libopenh264")
+        try:
+            self.assertEqual(ffmpeg_encode.find_ffmpeg("", fallbacks=[fallback]), fallback)
+            self.assertEqual(ffmpeg_encode.video_encoder(fallback), "libopenh264")
+        finally:
+            ffmpeg_encode.shutil.which, ffmpeg_encode._verify = real_which, real_verify
+            ffmpeg_encode._verified.pop(fallback, None)
+
+    def test_openh264_command_uses_bitrate(self):
+        command = ffmpeg_encode.build_command("ffmpeg", "f.%06d.png", 24, "out.mp4", video_codec="libopenh264")
+        self.assertIn("libopenh264", command)
+        self.assertIn("-b:v", command)
+        self.assertNotIn("-crf", command)
+        self.assertIn("libx264", ffmpeg_encode.build_command("ffmpeg", "f.%06d.png", 24, "out.mp4"))
+
 
 # ---------------------------------------------------------------------------
 # capture_job with fakes

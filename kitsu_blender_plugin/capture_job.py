@@ -243,6 +243,7 @@ class CaptureJob:
             start_number=0,
             audio_path=self._audio_path,
             extra_filters=extra_filters,
+            video_codec=ffmpeg_encode.video_encoder(self.ffmpeg),
         )
         self._encoder = ffmpeg_encode.Encoder(command, self.spec.frame_count)
         self._encoder.start()

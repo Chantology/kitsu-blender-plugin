@@ -7,11 +7,13 @@ DCC's own resolution and color management — and this module turns them
 into the same kind of video everywhere, with the same burn-in look and the
 same audio handling.
 
-ffmpeg comes from the plugin's preferences (an explicit path) or else the
-system PATH, and is checked *before* any capture UI opens, including that
-it has the libx264 encoder (LGPL-only builds don't). When there is none at
+ffmpeg comes from the plugin's preferences (an explicit path), else the
+system PATH, else a host-specific fallback (Houdini ships its own
+`hffmpeg`). It is checked *before* any capture UI opens, including that it
+has an H.264 encoder: libx264 when the build has it, otherwise
+libopenh264 (Houdini's hffmpeg, other LGPL builds). When there is none at
 all, `find_ffmpeg` raises FFmpegNotFound, and a host with its own encoder
-(Blender) can use that instead.
+(Blender, Nuke, Cinema 4D) can use that instead.
 
 Split into a pure `build_command` (unit-tested without ffmpeg installed)
 and an `Encoder` that runs it in the background and reports progress
@@ -35,8 +37,13 @@ _EXE_NAME = "ffmpeg.exe" if sys.platform == "win32" else "ffmpeg"
 # Visually lossless for review and still small enough to upload quickly.
 CRF = 18
 PRESET = "medium"
+# libopenh264 has no CRF; this bitrate looks clean at 1080p review sizes.
+OPENH264_BITRATE = "12M"
 
-_verified = {}  # exe path -> error message ("" when fine), per process
+# Preferred first. Each needs its own quality options, see build_command.
+_H264_ENCODERS = ("libx264", "libopenh264")
+
+_verified = {}  # exe path -> (error message or "", H.264 encoder), per process
 
 
 class FFmpegError(Exception):
@@ -44,43 +51,56 @@ class FFmpegError(Exception):
 
 
 class FFmpegNotFound(FFmpegError):
-    """No ffmpeg is set in the preferences and none is on the PATH. A host
-    with its own encoder (Blender) falls back to that; any other
+    """No ffmpeg is set in the preferences, on the PATH or in the host's
+    fallbacks. A host with its own encoder falls back to that; any other
     FFmpegError means an ffmpeg was found but can't be used, which is
     reported rather than silently worked around."""
 
 
-def _candidate(preferred_path):
+def _candidate(preferred_path, fallbacks=()):
     if preferred_path:
         path = os.path.expanduser(preferred_path.strip().strip('"'))
         if os.path.isdir(path):
             path = os.path.join(path, _EXE_NAME)
         return path
-    return shutil.which("ffmpeg")
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    for path in fallbacks:
+        if path and os.path.isfile(path):
+            return path
+    return None
 
 
-def find_ffmpeg(preferred_path=""):
+def find_ffmpeg(preferred_path="", fallbacks=()):
     """Return a usable ffmpeg executable path or raise FFmpegError.
 
     `preferred_path` (the plugin preference; may be a file or a folder)
-    wins over PATH. The executable is run once per process to make sure
-    it really is a working ffmpeg with libx264.
+    wins over PATH, and PATH over `fallbacks` (executables the host ships,
+    e.g. Houdini's hffmpeg). The executable is run once per process to
+    make sure it really is a working ffmpeg with an H.264 encoder.
     """
-    exe = _candidate(preferred_path)
+    exe = _candidate(preferred_path, fallbacks)
     if not exe:
         raise FFmpegNotFound(
             "ffmpeg was not found. Install ffmpeg (https://ffmpeg.org/) and "
             "either put it on your system PATH or set its path in the Kitsu "
-            "add-on preferences."
+            "plugin settings."
         )
     if not os.path.isfile(exe):
-        raise FFmpegError(f"The ffmpeg set in the preferences does not exist: {exe}")
+        raise FFmpegError(f"The ffmpeg set in the settings does not exist: {exe}")
 
     if exe not in _verified:
         _verified[exe] = _verify(exe)
-    if _verified[exe]:
-        raise FFmpegError(_verified[exe])
+    if _verified[exe][0]:
+        raise FFmpegError(_verified[exe][0])
     return exe
+
+
+def video_encoder(exe):
+    """The H.264 encoder `exe` (as returned by find_ffmpeg, which checked
+    it) will use; libx264 for an executable find_ffmpeg never checked."""
+    return (_verified.get(exe) or ("", None))[1] or _H264_ENCODERS[0]
 
 
 def _verify(exe):
@@ -93,15 +113,18 @@ def _verify(exe):
             creationflags=_SUBPROCESS_FLAGS,
         )
     except (OSError, subprocess.SubprocessError) as exc:
-        return f"Could not run ffmpeg ({exe}): {exc}"
+        return f"Could not run ffmpeg ({exe}): {exc}", None
     if result.returncode != 0:
-        return f"ffmpeg ({exe}) did not run correctly."
-    if "libx264" not in result.stdout:
-        return (
-            f"This ffmpeg build ({exe}) has no H.264 encoder (libx264). "
-            "Install a full (GPL) ffmpeg build."
-        )
-    return ""
+        return f"ffmpeg ({exe}) did not run correctly.", None
+    names = {line.split()[1] for line in result.stdout.splitlines() if len(line.split()) > 1}
+    for encoder in _H264_ENCODERS:
+        if encoder in names:
+            return "", encoder
+    return (
+        f"This ffmpeg build ({exe}) has no H.264 encoder (libx264 or "
+        "libopenh264). Install a full ffmpeg build.",
+        None,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -176,6 +199,7 @@ def build_command(
     start_number=0,
     audio_path=None,
     extra_filters=None,
+    video_codec="libx264",
 ):
     """The ffmpeg argument list for one capture encode.
 
@@ -183,7 +207,8 @@ def build_command(
     `start_number`. `audio_path` (WAV, already cut to the captured range)
     is muxed as AAC when given. `extra_filters` (e.g. from
     `burnin_filters`) run after the even-size scale, so the bar is drawn
-    on the final pixel grid.
+    on the final pixel grid. `video_codec` is "libx264" or
+    "libopenh264" (see video_encoder).
     """
     command = [
         ffmpeg,
@@ -207,10 +232,11 @@ def build_command(
     if audio_path:
         command += ["-map", "1:a:0", "-c:a", "aac", "-b:a", "192k", "-shortest"]
 
+    if video_codec == "libopenh264":
+        command += ["-c:v", "libopenh264", "-b:v", OPENH264_BITRATE]
+    else:
+        command += ["-c:v", "libx264", "-preset", PRESET, "-crf", str(CRF)]
     command += [
-        "-c:v", "libx264",
-        "-preset", PRESET,
-        "-crf", str(CRF),
         "-pix_fmt", "yuv420p",
         "-r", f"{float(fps):g}",
         "-movflags", "+faststart",
